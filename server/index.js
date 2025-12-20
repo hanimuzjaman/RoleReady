@@ -1,8 +1,8 @@
 /**
- * Final Updated Backend — Stable Translation + Gemini 2.0 Flash
+ * Backend — Local Llama3:8b (Ollama) Integration
  * --------------------------------------------------------------
  * Required packages:
- * npm i express multer cors mammoth pdf-parse playwright @google/generative-ai dotenv
+ * npm i express multer cors mammoth pdf-parse playwright axios dotenv
  *
  * Install Chromium once:
  * npx playwright install chromium
@@ -13,41 +13,54 @@ const cors = require("cors");
 const multer = require("multer");
 const pdfParse = require("pdf-parse");
 const mammoth = require("mammoth");
+const axios = require("axios");
 const { chromium } = require("playwright");
-const { GoogleGenerativeAI } = require("@google/generative-ai");
 require("dotenv").config();
 
 const app = express();
 const PORT = process.env.PORT || 8000;
 
+// --------------------------------------------------
+// LLaMA CONFIG
+// --------------------------------------------------
+const LLAMA_URL =
+  process.env.LOCAL_LLAMA_URL || "http://localhost:11434/api/generate";
+const LLAMA_MODEL =
+  process.env.LOCAL_LLAMA_MODEL || "llama3:8b";
+
+// --------------------------------------------------
 app.use(cors({ origin: "*" }));
 app.use(express.json({ limit: "30mb" }));
 app.use(express.urlencoded({ extended: true }));
 
 // --------------------------------------------------
-//              GEMINI 🔥 2.0 FLASH MODEL
+// UTIL — Call Local Llama (Ollama)
 // --------------------------------------------------
-if (!process.env.GEMINI_API_KEY) {
-  console.error("❌ Missing GEMINI_API_KEY in .env");
-  process.exit(1);
-}
-
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({
-  model: "gemini-2.0-flash",
-});
-
-// --------------------------------------------------
-// UTIL — Call Gemini safely
-// --------------------------------------------------
-async function callGeminiRaw(prompt) {
+async function callLocalLlama(prompt) {
   try {
-    const result = await model.generateContent(prompt);
-    const text = await result.response.text();
-    return text.trim();
+    const resp = await axios.post(
+      LLAMA_URL,
+      {
+        model: LLAMA_MODEL,
+        prompt,
+        stream: false,
+        options: {
+          temperature: 0.2,
+          top_p: 0.9,
+          
+        },
+      },
+      { timeout: 180000 }
+    );
+
+    if (!resp.data || typeof resp.data.response !== "string") {
+      throw new Error("Invalid response from Ollama");
+    }
+
+    return resp.data.response.trim();
   } catch (err) {
-    console.error("Gemini Error:", err.message);
-    throw new Error("Gemini API failed.");
+    console.error("Local LLaMA Error:", err.message);
+    throw new Error("Local LLaMA inference failed.");
   }
 }
 
@@ -56,7 +69,6 @@ async function callGeminiRaw(prompt) {
 // --------------------------------------------------
 function sanitizeOutput(str) {
   if (!str) return "";
-  // Removes common Gemini markdown wrappers
   return str
     .replace(/```json/gi, "")
     .replace(/```html/gi, "")
@@ -65,14 +77,58 @@ function sanitizeOutput(str) {
 }
 
 // --------------------------------------------------
-// UTIL – Clean extracted text
+// UTIL — Clean extracted text
 // --------------------------------------------------
 function cleanText(text = "") {
   return String(text)
     .replace(/\r\n/g, "\n")
-    .replace(/[^\x09\x0A\x0D\x20-\x7E\u00A0-\uFFFF]/g, " ") // Remove non-printable chars
+    .replace(/[^\x09\x0A\x0D\x20-\x7E\u00A0-\uFFFF]/g, " ")
     .replace(/[ \t]+/g, " ")
     .trim();
+}
+
+
+function extractRelevantResumeSections(text) {
+  if (!text) return "";
+
+  const lines = text.split("\n");
+
+  const keywords = [
+    "skill",
+    "experience",
+    "work experience",
+    "professional experience",
+    "projects",
+    "technologies",
+    "technical skills"
+  ];
+
+  let collecting = false;
+  const collected = [];
+
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+
+    if (keywords.some(k => lower.includes(k))) {
+      collecting = true;
+    }
+
+    if (collecting) {
+      collected.push(line);
+    }
+
+    // stop if education or personal sections start
+    if (
+      lower.includes("education") ||
+      lower.includes("summary") ||
+      lower.includes("objective")
+    ) {
+      collecting = false;
+    }
+  }
+
+  // HARD LIMIT to avoid timeouts
+  return collected.join("\n").slice(0, 2500);
 }
 
 // --------------------------------------------------
@@ -103,145 +159,156 @@ async function extractDOCXText(buffer) {
   const raw = await mammoth.extractRawText({ buffer });
   return cleanText(raw.value || "");
 }
+
 async function extractDOCXHtml(buffer) {
   const html = await mammoth.convertToHtml({ buffer });
   return html.value || "";
 }
 
 // --------------------------------------------------
-// FIXED PROMPTS
+// PROMPTS
 // --------------------------------------------------
-
-// PROMPT: Analyze Resume (NEW)
 function buildAnalyzePrompt(resumeText, jobDescription) {
   return `
-Analyze the following resume against the job description.
+Compare the candidate's skills and experience with the job description.
 
-RESUME TEXT:
----
-${resumeText}
----
+IMPORTANT RULES:
+- You MUST identify at least 2 weaknesses or gaps.
+- Weaknesses are REQUIRED even if the candidate is strong.
+- Weaknesses should be based on missing skills, experience, certifications, or tools.
 
-JOB DESCRIPTION:
----
-${jobDescription}
----
+Return ONLY valid JSON.
+No explanations. No markdown.
 
-RULES:
-- Respond ONLY with a single JSON object.
-- The output MUST strictly follow the JSON Schema below.
-- Do NOT include any text, explanations, or markdown fences (\`\`\`).
-
-JSON SCHEMA:
+Schema:
 {
-  "matchPercentage": number, // Overall percentage match (0-100)
-  "strengths": string[], // 3-5 key strengths related to the job description
-  "weaknesses": string[], // 3-5 key weaknesses/gaps compared to the job description
-  "suggestions": string[] // 3-5 suggestions for improving the resume for this job
+  "matchPercentage": number,
+  "strengths": string[],
+  "weaknesses": string[],
+  "suggestions": string[]
 }
+
+Rules:
+- strengths: max 3 items
+- weaknesses: min 2, max 3 items
+- suggestions: max 3 items
+
+Candidate (Skills & Experience):
+${resumeText}
+
+Job Description:
+${jobDescription}
 `;
 }
 
 
-// PLAIN TEXT TRANSLATION
 function buildTranslatePlainPrompt(text, lang) {
   return `
 Translate the following resume text into "${lang}".
 
-RULES:
-- Return ONLY translated text.
-- NO markdown.
-- NO code fences.
-- NO JSON.
-- Preserve exact line breaks and spacing.
+Rules:
+- Return ONLY translated text
+- Preserve line breaks
+- No markdown, no commentary
 
-TEXT:
+Text:
 ${text}
 `;
 }
 
-// HTML TRANSLATION
 function buildTranslateHtmlPrompt(html, lang) {
   return `
 Translate the HTML resume into "${lang}".
 
-RULES:
-- Translate ONLY visible text.
-- Keep ALL HTML tags & structure EXACTLY the same.
-- Do NOT add code fences or markdown.
-- Do NOT add <html>, <body>, or wrappers.
-- Return ONLY the translated HTML fragment.
+Rules:
+- Translate visible text only
+- Preserve ALL HTML tags and structure
+- No wrappers, no markdown
 
-HTML_INPUT:
+HTML:
 ${html}
 `;
 }
 
 // --------------------------------------------------
-//           ENDPOINT: Analyze Resume (NEW)
+// ENDPOINT: Analyze Resume
 // --------------------------------------------------
 app.post("/analyze-resume", upload.single("file"), async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ error: "Resume file required." });
+    if (!req.file) {
+      return res.status(400).json({ error: "Resume file required." });
+    }
+
     const { jobDescription } = req.body;
-    if (!jobDescription || typeof jobDescription !== 'string') {
-        return res.status(400).json({ error: "Job description required." });
+    if (!jobDescription || typeof jobDescription !== "string") {
+      return res.status(400).json({ error: "Job description required." });
     }
 
     const ext = req.file.originalname.split(".").pop().toLowerCase();
     let resumeText = "";
 
-    // 1. Extract text from uploaded file
     if (ext === "pdf") resumeText = await extractPDF(req.file.buffer);
     else if (ext === "docx") resumeText = await extractDOCXText(req.file.buffer);
-    else return res.status(400).json({ error: "Unsupported file type. Use PDF or DOCX." });
+    else {
+      return res.status(400).json({ error: "Unsupported file type." });
+    }
 
     if (resumeText.length < 50) {
-        return res.status(400).json({ error: "Could not extract enough text from the resume." });
+      return res.status(400).json({ error: "Resume text too short." });
     }
 
-    // 2. Call Gemini
-    const prompt = buildAnalyzePrompt(resumeText, jobDescription);
-    const rawJson = sanitizeOutput(await callGeminiRaw(prompt));
+    const focusedResumeText = extractRelevantResumeSections(resumeText);
 
-    // 3. Parse and return
-    // Note: Use try/catch for JSON.parse for robustness
+const prompt = buildAnalyzePrompt(
+  focusedResumeText,
+  jobDescription.slice(0, 1500)
+);
+
+    const raw = sanitizeOutput(await callLocalLlama(prompt));
+
     try {
-        const result = JSON.parse(rawJson);
-        return res.json(result);
-    } catch (parseError) {
-        console.error("JSON Parse Error:", parseError, "Raw AI Output:", rawJson);
-        return res.status(500).json({ error: "AI returned invalid analysis format." });
-    }
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed.weaknesses) || parsed.weaknesses.length === 0) {
+  parsed.weaknesses = [
+    "Limited professional experience compared to job requirements",
+    "Missing some job-specific tools or certifications"
+  ];
+}
 
+      return res.json(parsed);
+    }
+     catch {
+      console.error("Invalid JSON from LLaMA:", raw);
+      return res.status(500).json({ error: "AI returned invalid format." });
+    }
   } catch (err) {
-    console.error("analyze-resume error:", err);
-    res.status(500).json({ error: "Failed to analyze resume. Check API key and file format." });
+    console.error("Analyze error:", err);
+    res.status(500).json({ error: "Failed to analyze resume." });
   }
 });
 
 // --------------------------------------------------
-//           ENDPOINT: Extract Text (PDF/DOCX)
+// ENDPOINT: Extract Text
 // --------------------------------------------------
 app.post("/extract-text", upload.single("file"), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: "File required." });
 
     const ext = req.file.originalname.split(".").pop().toLowerCase();
-    let text = "";
+    const text =
+      ext === "pdf"
+        ? await extractPDF(req.file.buffer)
+        : await extractDOCXText(req.file.buffer);
 
-    if (ext === "pdf") text = await extractPDF(req.file.buffer);
-    else text = await extractDOCXText(req.file.buffer);
-
-    return res.json({ text });
+    res.json({ text });
   } catch (err) {
-    console.error("extract-text error:", err);
+    console.error("Extract error:", err);
     res.status(500).json({ error: "Failed to extract text." });
   }
 });
 
 // --------------------------------------------------
-//   ENDPOINT: TRANSLATE — Dual View (Plain or HTML)
+// ENDPOINT: Translate Resume (Dual)
 // --------------------------------------------------
 app.post("/translate-resume-dual", upload.single("file"), async (req, res) => {
   try {
@@ -250,107 +317,89 @@ app.post("/translate-resume-dual", upload.single("file"), async (req, res) => {
 
     let original = "";
 
-    // Extract source (HTML if DOCX uploaded)
     if (req.file) {
-      const ext = req.file.originalname.split(".").pop().toLowerCase();
-      if (ext !== "docx") return res.status(400).json({ error: "Upload must be DOCX for formatted translation." });
+      if (!req.file.originalname.endsWith(".docx")) {
+        return res.status(400).json({ error: "DOCX required for formatted translation." });
+      }
       original = await extractDOCXHtml(req.file.buffer);
     } else if (req.body.resumeText) {
       original = req.body.resumeText;
     } else {
-      return res.status(400).json({ error: "resumeText or DOCX file required." });
+      return res.status(400).json({ error: "resumeText or DOCX required." });
     }
 
     let translated = "";
 
-    // Use HTML translation if HTML detected
     if (original.trim().startsWith("<")) {
-      const prompt = buildTranslateHtmlPrompt(original, lang);
-      translated = sanitizeOutput(await callGeminiRaw(prompt));
+      translated = sanitizeOutput(
+        await callLocalLlama(buildTranslateHtmlPrompt(original, lang))
+      );
 
-      // Robustness check: If translation is empty or doesn't look like HTML → fallback to plain text
-      if (!translated || !translated.includes("<")) {
-        console.log("HTML translation failed/returned garbage, falling back to plain text.");
-        const fallback = buildTranslatePlainPrompt(original, lang);
-        translated = sanitizeOutput(await callGeminiRaw(fallback));
+      if (!translated.includes("<")) {
+        translated = sanitizeOutput(
+          await callLocalLlama(buildTranslatePlainPrompt(original, lang))
+        );
       }
     } else {
-      // Plain text translation
-      const prompt = buildTranslatePlainPrompt(original, lang);
-      translated = sanitizeOutput(await callGeminiRaw(prompt));
+      translated = sanitizeOutput(
+        await callLocalLlama(buildTranslatePlainPrompt(original, lang))
+      );
     }
 
-    return res.json({
+    res.json({
       originalResume: original,
       translatedResume: translated,
     });
   } catch (err) {
-    console.error("translate-dual error:", err);
-    res.status(500).json({ error: "Translation failed" });
+    console.error("Translate error:", err);
+    res.status(500).json({ error: "Translation failed." });
   }
 });
 
 // --------------------------------------------------
-// ENDPOINT: TRANSLATE HTML → PDF (Playwright)
+// ENDPOINT: Translate HTML → PDF
 // --------------------------------------------------
 app.post("/translate-html-pdf", upload.single("file"), async (req, res) => {
-  let browser = null;
+  let browser;
   try {
     const lang = req.body.targetLanguage;
     if (!lang) return res.status(400).json({ error: "targetLanguage required." });
 
-    let inputHtml = "";
+    let html = "";
 
-    if (req.file) {
-      // Only DOCX files can reliably generate formatted HTML for PDF conversion
-      inputHtml = await extractDOCXHtml(req.file.buffer);
-    } else if (req.body.resumeHtml) {
-      inputHtml = req.body.resumeHtml;
-    } else {
-      return res.status(400).json({ error: "DOCX file or resumeHtml required." });
-    }
+    if (req.file) html = await extractDOCXHtml(req.file.buffer);
+    else if (req.body.resumeHtml) html = req.body.resumeHtml;
+    else return res.status(400).json({ error: "DOCX or resumeHtml required." });
 
     const translatedHtml = sanitizeOutput(
-      await callGeminiRaw(buildTranslateHtmlPrompt(inputHtml, lang))
+      await callLocalLlama(buildTranslateHtmlPrompt(html, lang))
     );
-    
-    // Playwright launch with stability arguments
-    browser = await chromium.launch({ 
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
-      headless: true
-    });
-    const page = await browser.newPage();
 
-    // Set page content to the translated HTML
+    browser = await chromium.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const page = await browser.newPage();
     await page.setContent(`
       <html>
-      <body style="font-family: Arial, sans-serif; padding: 20px; max-width: 800px; margin: 0 auto;">
-        ${translatedHtml}
-      </body>
+        <body style="font-family: Arial; padding: 20px;">
+          ${translatedHtml}
+        </body>
       </html>
     `);
 
-    // Generate PDF
-    const pdf = await page.pdf({ 
-        format: "A4", 
-        printBackground: true, 
-        margin: { top: '1in', right: '1in', bottom: '1in', left: '1in' }
-    });
-    
+    const pdf = await page.pdf({ format: "A4", printBackground: true });
     await browser.close();
-    browser = null;
 
-    // Send PDF response to the client
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `attachment; filename=translated_${lang}.pdf`);
-    return res.send(pdf);
+    res.send(pdf);
   } catch (err) {
-    console.error("translate-html-pdf error:", err);
-    res.status(500).json({ error: "PDF translation failed" });
+    console.error("PDF error:", err);
+    res.status(500).json({ error: "PDF translation failed." });
   } finally {
-    if (browser) {
-      await browser.close().catch(e => console.error("Error closing browser:", e));
-    }
+    if (browser) await browser.close().catch(() => {});
   }
 });
 
