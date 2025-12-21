@@ -1,16 +1,34 @@
 import { useState, useRef } from "react";
 import { useTheme } from "../contexts/ThemeContext";
+import toast from "react-hot-toast";
 
 const backend = "http://localhost:8000";
 
+/**
+ * Extended language list (International + Indian)
+ */
 const LANGUAGES = [
+  "English",
+  "Hindi",
+  "Bengali",
+  "Tamil",
+  "Telugu",
+  "Marathi",
+  "Gujarati",
+  "Kannada",
+  "Malayalam",
+  "Punjabi",
+  "Urdu",
   "German",
   "French",
-  "Hindi",
   "Spanish",
   "Arabic",
   "Italian",
   "Portuguese",
+  "Chinese (Simplified)",
+  "Japanese",
+  "Korean",
+  "Russian",
 ];
 
 export default function ResumeTools() {
@@ -20,7 +38,6 @@ export default function ResumeTools() {
   const [language, setLanguage] = useState("");
   const [originalText, setOriginalText] = useState("");
   const [translatedText, setTranslatedText] = useState("");
-  const [isDocx, setIsDocx] = useState(false);
   const [loading, setLoading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
 
@@ -38,7 +55,7 @@ export default function ResumeTools() {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       ].includes(f.type)
     ) {
-      alert("Upload PDF or DOCX only");
+      toast.error("Only PDF or DOCX files are allowed");
       return;
     }
 
@@ -46,19 +63,24 @@ export default function ResumeTools() {
     setOriginalText("");
     setTranslatedText("");
 
-    // extract original text for preview
     const fd = new FormData();
     fd.append("file", f);
 
     try {
+      toast.loading("Extracting resume text...");
       const res = await fetch(`${backend}/extract-text`, {
         method: "POST",
         body: fd,
       });
       const data = await res.json();
-      if (res.ok) setOriginalText(data.text || "");
+      toast.dismiss();
+
+      if (!res.ok) throw new Error(data.error);
+      setOriginalText(data.text || "");
+      toast.success("Resume uploaded successfully");
     } catch {
-      setOriginalText("");
+      toast.dismiss();
+      toast.error("Failed to extract resume text");
     }
   };
 
@@ -67,11 +89,13 @@ export default function ResumeTools() {
   // ---------------------------
   const translateResume = async () => {
     if (!file || !language) {
-      return alert("Upload resume and select language");
+      toast.error("Upload resume and select a language");
+      return;
     }
 
     setLoading(true);
     setTranslatedText("");
+    toast.loading("Translating resume...");
 
     const fd = new FormData();
     fd.append("file", file);
@@ -84,21 +108,25 @@ export default function ResumeTools() {
       });
 
       const data = await res.json();
+      toast.dismiss();
+
       if (!res.ok) throw new Error(data.error);
 
-      setTranslatedText(data.translatedText);
-      setIsDocx(data.isDocx);
+      setTranslatedText(data.translatedText || "");
+      toast.success("Translation completed");
     } catch (err) {
-      alert(err.message || "Translation failed");
+      toast.dismiss();
+      toast.error(err.message || "Translation failed");
     } finally {
       setLoading(false);
     }
   };
 
   // ---------------------------
-  // DOWNLOAD
+  // DOWNLOAD DOCX
   // ---------------------------
-  const downloadResume = async () => {
+  const downloadDocx = async () => {
+    toast.loading("Preparing DOCX...");
     const res = await fetch(`${backend}/download-translated-resume`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -106,15 +134,19 @@ export default function ResumeTools() {
     });
 
     const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
+    toast.dismiss();
 
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = `translated_resume_${language}.docx`;
     a.click();
-
     URL.revokeObjectURL(url);
+
+    toast.success("DOCX downloaded");
   };
+
+ 
 
   // ---------------------------
   // DRAG & DROP
@@ -217,7 +249,7 @@ export default function ResumeTools() {
               : "bg-teal-400 hover:bg-teal-500"
           }`}
         >
-          Translate
+          {loading ? "Translating..." : "Translate"}
         </button>
       </div>
 
@@ -242,21 +274,21 @@ export default function ResumeTools() {
               isDarkMode ? "bg-gray-800" : "bg-white"
             }`}
           >
-            <h3 className="font-bold text-purple-400 mb-3">
-              Translated
-            </h3>
+            <h3 className="font-bold text-purple-400 mb-3">Translated</h3>
             <pre className="whitespace-pre-wrap text-sm">
               {translatedText || "—"}
             </pre>
 
-            {translatedText && isDocx && (
-              <div className="flex justify-center">
+            {translatedText && (
+              <div className="flex flex-wrap gap-4 justify-center mt-6">
                 <button
-                  onClick={downloadResume}
-                  className="mt-6 px-10 py-3 bg-blue-600 text-white font-bold rounded-lg"
+                  onClick={downloadDocx}
+                  className="px-8 py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700"
                 >
-                  Download Translated Resume
+                  Download DOCX
                 </button>
+
+                
               </div>
             )}
           </div>

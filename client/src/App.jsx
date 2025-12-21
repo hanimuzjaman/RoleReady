@@ -1,14 +1,20 @@
 import { createBrowserRouter, RouterProvider, Outlet } from "react-router-dom";
+import { Toaster } from "react-hot-toast";
+
 import Navbar from "./components/Navbar";
 import FormPage from "./components/FormPage";
 import HeroPage from "./components/HeroPage";
 import PageNotFound from "./components/PageNotFound";
 import ResumeTools from "./components/ResumeTools";
 
+// -------------------------
+// Layout Wrapper
+// -------------------------
 const Layout = () => {
   return (
     <div className="w-full min-h-screen overflow-x-hidden">
       <Navbar />
+
       <main className="w-full">
         <Outlet />
       </main>
@@ -16,10 +22,13 @@ const Layout = () => {
   );
 };
 
+// -------------------------
+// Router Configuration
+// -------------------------
 const router = createBrowserRouter([
   {
     path: "/",
-    element: <Layout />, // Wraps Navbar + Outlet
+    element: <Layout />,
     children: [
       { index: true, element: <HeroPage /> },
       { path: "form", element: <FormPage /> },
@@ -29,10 +38,26 @@ const router = createBrowserRouter([
   },
 ]);
 
+// -------------------------
+// App Root
+// -------------------------
 function App() {
-  return <RouterProvider router={router} />;
+  return (
+    <>
+      {/* Global Toast Notifications */}
+      <Toaster
+        position="top-right"
+        toastOptions={{
+          duration: 3000,
+          style: {
+            fontSize: "14px",
+          },
+        }}
+      />
+
+      <RouterProvider router={router} />
+    </>
+  );
 }
 
 export default App;
-
-
